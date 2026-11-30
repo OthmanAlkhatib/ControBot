@@ -959,6 +959,10 @@ class TelegramUI:
             )
         elif action == "memberprofile":
             await self._show_member_profile(query, int(parts[1]))
+        elif action == "removedmemberprofile":
+            await self._show_member_profile(
+                query, int(parts[1]), back_callback="admin:removedmembers"
+            )
         elif action == "remmember":
             await self.business.remove_member(user.id, int(parts[1]), "telegram_confirmed_removal")
             await query.edit_message_text(
@@ -1478,10 +1482,21 @@ class TelegramUI:
                 reply_markup=await self.back_markup("flowcancel:meetings"),
             )
         elif section == "members":
+            active_count_row = await self.db.fetchone(
+                "SELECT COUNT(*) AS count FROM members WHERE status='active'"
+            )
             await query.edit_message_text(
-                await self.t("admin.members.title"),
+                await self.t(
+                    "admin.members.summary", active_count=int(active_count_row["count"])
+                ),
                 reply_markup=InlineKeyboardMarkup(
                     [
+                        [
+                            InlineKeyboardButton(
+                                await self.t("admin.button.removed_members"),
+                                callback_data="admin:removedmembers",
+                            )
+                        ],
                         [
                             InlineKeyboardButton(
                                 await self.t("admin.button.generate_link"),
@@ -1560,6 +1575,8 @@ class TelegramUI:
             )
         elif section == "listmembers":
             await self._list_members(query)
+        elif section == "removedmembers":
+            await self._list_removed_members(query)
         elif section == "admins":
             admins = await self.db.fetchall(
                 """SELECT telegram_id, display_name, can_attendance, can_finance FROM admins
@@ -2004,7 +2021,8 @@ class TelegramUI:
 
     async def _list_members(self, query) -> None:
         rows = await self.db.fetchall(
-            "SELECT id, display_name, telegram_id, status FROM members ORDER BY display_name LIMIT 30"
+            """SELECT id, display_name, telegram_id FROM members
+               WHERE status='active' ORDER BY display_name LIMIT 30"""
         )
         if not rows:
             await query.edit_message_text(
@@ -2015,7 +2033,7 @@ class TelegramUI:
         buttons = [
             [
                 InlineKeyboardButton(
-                    f"{'✅' if r['status'] == 'active' else '⛔'} {r['display_name']} — {r['telegram_id']}",
+                    f"✅ {r['display_name']} — {r['telegram_id']}",
                     callback_data=f"memberprofile:{r['id']}",
                 )
             ]
@@ -2024,6 +2042,32 @@ class TelegramUI:
         buttons.append([await self.back_button("admin:members")])
         await query.edit_message_text(
             await self.t("admin.members.choose"), reply_markup=InlineKeyboardMarkup(buttons)
+        )
+
+    async def _list_removed_members(self, query) -> None:
+        rows = await self.db.fetchall(
+            """SELECT id, display_name, telegram_id FROM members
+               WHERE status='removed' ORDER BY display_name LIMIT 30"""
+        )
+        if not rows:
+            await query.edit_message_text(
+                await self.t("admin.no_items"),
+                reply_markup=await self.back_markup("admin:members"),
+            )
+            return
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    f"⛔ {row['display_name']} — {row['telegram_id']}",
+                    callback_data=f"removedmemberprofile:{row['id']}",
+                )
+            ]
+            for row in rows
+        ]
+        buttons.append([await self.back_button("admin:members")])
+        await query.edit_message_text(
+            await self.t("admin.removed_members.choose", removed_count=len(rows)),
+            reply_markup=InlineKeyboardMarkup(buttons),
         )
 
     async def _show_unpaid_fines(self, query) -> None:

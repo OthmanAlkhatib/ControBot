@@ -304,6 +304,9 @@ DEFAULT_TEMPLATES: dict[str, DefaultTemplate] = {
     ),
     "admin.meetings.title": DefaultTemplate("admin", "إدارة المجالس"),
     "admin.members.title": DefaultTemplate("admin", "إدارة الأعضاء"),
+    "admin.members.summary": DefaultTemplate(
+        "admin", "👥 إدارة الأعضاء\n\n✅ عدد الأعضاء النشطين: {active_count}", ("active_count",)
+    ),
     "admin.admins.title": DefaultTemplate("admin", "إدارة المشرفين"),
     "admin.freezes.title": DefaultTemplate("admin", "إدارة التجميد"),
     "admin.backup.title": DefaultTemplate("admin", "النسخ الاحتياطي والاستعادة"),
@@ -312,6 +315,10 @@ DEFAULT_TEMPLATES: dict[str, DefaultTemplate] = {
     "admin.choose_member_correction": DefaultTemplate("admin", "اختر العضو المراد تصحيح سجله:"),
     "admin.choose_status": DefaultTemplate("admin", "اختر الحالة الصحيحة:"),
     "admin.members.choose": DefaultTemplate("admin", "الأعضاء — اختر عضواً لفتح ملفه:"),
+    "admin.removed_members.choose": DefaultTemplate(
+        "admin", "⛔ الأعضاء المزالون ({removed_count}) — اختر عضواً لفتح ملفه:",
+        ("removed_count",),
+    ),
     "admin.texts.choose": DefaultTemplate(
         "admin", "اختر النص لتعديله، أو ابحث بكلمة/مفتاح. يتم التحقق من متغيرات القالب قبل الحفظ."
     ),
@@ -342,6 +349,7 @@ DEFAULT_TEMPLATES: dict[str, DefaultTemplate] = {
     "admin.button.create_meeting": DefaultTemplate("buttons", "➕ إنشاء مجلس"),
     "admin.button.add_member": DefaultTemplate("buttons", "➕ إضافة عضو"),
     "admin.button.member_list": DefaultTemplate("buttons", "📋 القائمة"),
+    "admin.button.removed_members": DefaultTemplate("buttons", "⛔ عرض الأعضاء المزالين"),
     "admin.button.add_admin": DefaultTemplate("buttons", "➕ إضافة مشرف"),
     "admin.button.new_freeze": DefaultTemplate("buttons", "➕ تجميد عضو"),
     "admin.button.export_backup": DefaultTemplate("buttons", "📤 تصدير نسخة"),

@@ -134,6 +134,53 @@ async def test_supervisor_is_selected_from_members_and_keeps_member_interface(se
 
 
 @pytest.mark.asyncio
+async def test_member_management_separates_active_and_removed_members(service, db):
+    active_id = await service.add_member(SUPER_ADMIN_ID, 301, "عضو نشط")
+    removed_id = await service.add_member(SUPER_ADMIN_ID, 302, "عضو مزال")
+    await service.remove_member(SUPER_ADMIN_ID, removed_id, "test")
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    query = NavigationQuery()
+    update = SimpleNamespace(
+        callback_query=query, effective_user=SimpleNamespace(id=SUPER_ADMIN_ID)
+    )
+
+    await ui._dispatch_callback(update, SimpleNamespace(), "admin:members")
+    text, markup = query.edits[-1]
+    assert "1" in text
+    assert markup.inline_keyboard[0][0].callback_data == "admin:removedmembers"
+
+    await ui._dispatch_callback(update, SimpleNamespace(), "admin:listmembers")
+    text, markup = query.edits[-1]
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert f"memberprofile:{active_id}" in callbacks
+    assert f"memberprofile:{removed_id}" not in callbacks
+    assert "عضو نشط" in str(markup.inline_keyboard)
+    assert "عضو مزال" not in str(markup.inline_keyboard)
+
+    await ui._dispatch_callback(update, SimpleNamespace(), "admin:removedmembers")
+    text, markup = query.edits[-1]
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert f"removedmemberprofile:{removed_id}" in callbacks
+    assert f"removedmemberprofile:{active_id}" not in callbacks
+    assert "عضو مزال" in str(markup.inline_keyboard)
+    assert "عضو نشط" not in str(markup.inline_keyboard)
+
+    await ui._dispatch_callback(
+        update, SimpleNamespace(), f"removedmemberprofile:{removed_id}"
+    )
+    _, markup = query.edits[-1]
+    callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
+    assert "admin:removedmembers" in callbacks
+
+
+@pytest.mark.asyncio
 async def test_excuse_inline_flow_has_contextual_back_button(service, db):
     await service.add_member(SUPER_ADMIN_ID, 200, "member")
     meeting_id = await service.create_meeting(
