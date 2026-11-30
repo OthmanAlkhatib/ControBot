@@ -1,0 +1,1 @@
+ALTER TABLE meetings ADD COLUMN content TEXT NOT NULL DEFAULT '';

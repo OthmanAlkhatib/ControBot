@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue,rate-limiter]==22.8
+aiosqlite==0.22.1
+python-dotenv==1.2.1
+tzdata==2025.3
+

@@ -1,0 +1,26 @@
+[Unit]
+Description=ControBot Telegram council attendance bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=controbot
+Group=controbot
+WorkingDirectory=/opt/controbot/current
+EnvironmentFile=/etc/controbot/controbot.env
+Environment=PYTHONPATH=/opt/controbot/current/src
+ExecStart=/opt/controbot/venv/bin/python -m controbot.main
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/controbot /var/log/controbot
+
+[Install]
+WantedBy=multi-user.target
+

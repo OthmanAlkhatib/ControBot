@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "controbot"
+version = "0.2.0"
+description = "Arabic Telegram bot for youth council attendance management"
+requires-python = ">=3.12"
+dependencies = [
+  "python-telegram-bot[job-queue,rate-limiter]==22.8",
+  "aiosqlite==0.22.1",
+  "python-dotenv==1.2.1",
+  "tzdata==2025.3",
+]
+
+[project.scripts]
+controbot = "controbot.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]
+
