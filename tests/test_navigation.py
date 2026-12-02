@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -178,6 +179,208 @@ async def test_member_management_separates_active_and_removed_members(service, d
     _, markup = query.edits[-1]
     callbacks = [button.callback_data for row in markup.inline_keyboard for button in row]
     assert "admin:removedmembers" in callbacks
+
+
+@pytest.mark.asyncio
+async def test_member_rename_flow_notifies_target_with_old_and_new_names(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 401, "اسم خاطئ")
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    query = NavigationQuery()
+    callback_update = SimpleNamespace(
+        callback_query=query, effective_user=SimpleNamespace(id=SUPER_ADMIN_ID)
+    )
+    await ui._dispatch_callback(
+        callback_update, SimpleNamespace(), f"renamemember:{member_id}"
+    )
+    assert query.edits[-1][0] == await service.render_text(
+        "admin.prompt.rename_member", old_name="اسم خاطئ"
+    )
+    message = NavigationMessage("الاسم الصحيح")
+    await ui.text_router(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=SUPER_ADMIN_ID), effective_message=message
+        ),
+        SimpleNamespace(user_data={}),
+    )
+
+    member = await db.fetchone("SELECT display_name FROM members WHERE id=?", (member_id,))
+    assert member["display_name"] == "الاسم الصحيح"
+    notification = await db.fetchone(
+        """SELECT payload_json FROM notifications
+           WHERE recipient_telegram_id=401 AND notification_type='member_updated'"""
+    )
+    notice = json.loads(notification["payload_json"])["text"]
+    assert "اسم خاطئ" in notice
+    assert "الاسم الصحيح" in notice
+    assert "الاسم الصحيح" in message.replies[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_freeze_picker_uses_member_names_and_freeze_notifies_member(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 402, "عضو للتجميد")
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    query = NavigationQuery()
+    callback_update = SimpleNamespace(
+        callback_query=query, effective_user=SimpleNamespace(id=SUPER_ADMIN_ID)
+    )
+    await ui._dispatch_callback(callback_update, SimpleNamespace(), "admin:newfreeze")
+    callbacks = [
+        button.callback_data
+        for row in query.edits[-1][1].inline_keyboard
+        for button in row
+    ]
+    assert f"freezemember:{member_id}" in callbacks
+    assert "عضو للتجميد" in str(query.edits[-1][1].inline_keyboard)
+
+    await ui._dispatch_callback(
+        callback_update, SimpleNamespace(), f"freezemember:{member_id}"
+    )
+    start_message = NavigationMessage("10.12.2026")
+    await ui.text_router(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=SUPER_ADMIN_ID),
+            effective_message=start_message,
+        ),
+        SimpleNamespace(user_data={}),
+    )
+    end_message = NavigationMessage("18.12.2026")
+    await ui.text_router(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=SUPER_ADMIN_ID), effective_message=end_message
+        ),
+        SimpleNamespace(user_data={}),
+    )
+    notification = await db.fetchone(
+        """SELECT payload_json FROM notifications
+           WHERE recipient_telegram_id=402 AND idempotency_key LIKE 'freeze-started:%'"""
+    )
+    notice = json.loads(notification["payload_json"])["text"]
+    assert "10.12.2026" in notice
+    assert "18.12.2026" in notice
+    assert "عضو للتجميد" in end_message.replies[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_finalize_queues_each_member_recorded_attendance_status(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 403, "عضو حاضر")
+    meeting_id = await insert_meeting(
+        db, title="مجلس الإشعار", start=utc_now() - timedelta(hours=2), finalized=True
+    )
+    await insert_attendance(db, meeting_id, member_id, "present", 0, 0)
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    await ui._post_finalize_notifications(meeting_id)
+    notification = await db.fetchone(
+        """SELECT payload_json FROM notifications
+           WHERE recipient_telegram_id=403 AND notification_type='attendance_finalized'"""
+    )
+    notice = json.loads(notification["payload_json"])["text"]
+    assert "مجلس الإشعار" in notice
+    assert await service.render_text("label.attendance.present") in notice
+
+
+@pytest.mark.asyncio
+async def test_attendance_correction_notifies_target_with_before_and_after(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 405, "عضو مصحح حضوره")
+    meeting_id = await insert_meeting(
+        db, title="مجلس التصحيح", start=utc_now() - timedelta(hours=2), finalized=True
+    )
+    await insert_attendance(db, meeting_id, member_id, "present", 0, 0)
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    await ui.set_state(
+        SUPER_ADMIN_ID,
+        "correction_reason",
+        {
+            "meeting_id": meeting_id,
+            "member_id": member_id,
+            "status": "absent_unexcused",
+        },
+    )
+    message = NavigationMessage("تصحيح بعد المراجعة")
+    await ui.text_router(
+        SimpleNamespace(
+            effective_user=SimpleNamespace(id=SUPER_ADMIN_ID), effective_message=message
+        ),
+        SimpleNamespace(user_data={}),
+    )
+    notification = await db.fetchone(
+        """SELECT payload_json FROM notifications
+           WHERE recipient_telegram_id=405 AND notification_type='attendance_updated'"""
+    )
+    notice = json.loads(notification["payload_json"])["text"]
+    assert "مجلس التصحيح" in notice
+    assert await service.render_text("label.attendance.present") in notice
+    assert await service.render_text("label.attendance.absent_unexcused") in notice
+    assert "عضو مصحح حضوره" in message.replies[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_secret_membership_repair_creates_backup_and_notifies_affected_member(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 404, "عضو مصحح")
+    await service.remove_member(SUPER_ADMIN_ID, member_id)
+    await service.add_member(SUPER_ADMIN_ID, 404, "عضو مصحح")
+    ui = TelegramUI(
+        db,
+        service,
+        NotificationService(
+            db, NavigationBot(), SUPER_ADMIN_ID, template_renderer=service.render_text
+        ),
+        BackupService(db),
+    )
+    query = NavigationQuery()
+    await ui._dispatch_callback(
+        SimpleNamespace(
+            callback_query=query, effective_user=SimpleNamespace(id=SUPER_ADMIN_ID)
+        ),
+        SimpleNamespace(),
+        "repairmemberships:confirm",
+    )
+    periods = await db.fetchall(
+        "SELECT id FROM membership_periods WHERE member_id=?", (member_id,)
+    )
+    assert len(periods) == 1
+    assert await db.integrity_check()
+    assert list((db.path.parent / "backups").glob("membership-history-before-*.db"))
+    assert await db.fetchone(
+        """SELECT id FROM notifications
+           WHERE recipient_telegram_id=404
+             AND idempotency_key=?""",
+        (f"membership-history-repaired:{member_id}",),
+    )
+
+
+def test_admin_actions_do_not_use_ambiguous_generic_saved_message():
+    source = (Path(__file__).parents[1] / "src" / "controbot" / "telegram_ui.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'self.t("admin.saved")' not in source
 
 
 @pytest.mark.asyncio

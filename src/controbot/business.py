@@ -238,6 +238,99 @@ class BusinessService:
                 reason,
             )
 
+    async def rename_member(self, actor_id: int, member_id: int, display_name: str) -> tuple[str, str]:
+        await self.require_role(actor_id, Role.SUPER_ADMIN)
+        display_name = display_name.strip()
+        if not display_name:
+            raise BusinessError("member name is required")
+        async with self.db.transaction() as conn:
+            member = await (
+                await conn.execute("SELECT * FROM members WHERE id=?", (member_id,))
+            ).fetchone()
+            if not member:
+                raise BusinessError("member not found")
+            old_name = str(member["display_name"])
+            await conn.execute(
+                "UPDATE members SET display_name=? WHERE id=?", (display_name, member_id)
+            )
+            await conn.execute(
+                "UPDATE admins SET display_name=? WHERE telegram_id=?",
+                (display_name, int(member["telegram_id"])),
+            )
+            await self._audit_tx(
+                conn,
+                actor_id,
+                "member.rename",
+                "member",
+                str(member_id),
+                {"display_name": old_name},
+                {"display_name": display_name},
+            )
+        return old_name, display_name
+
+    async def membership_history_repair_preview(self, actor_id: int) -> tuple[int, int]:
+        await self.require_role(actor_id, Role.SUPER_ADMIN)
+        row = await self.db.fetchone(
+            """SELECT COUNT(*) AS members_count, COALESCE(SUM(period_count - 1), 0) AS extra_periods
+               FROM (
+                   SELECT member_id, COUNT(*) AS period_count FROM membership_periods
+                   GROUP BY member_id HAVING COUNT(*) > 1
+               )"""
+        )
+        return int(row["members_count"]), int(row["extra_periods"])
+
+    async def repair_membership_history(self, actor_id: int) -> list[aiosqlite.Row]:
+        """Merge duplicate membership periods into one continuous historical period per member."""
+        await self.require_role(actor_id, Role.SUPER_ADMIN)
+        async with self.db.transaction() as conn:
+            cursor = await conn.execute(
+                """SELECT m.id, m.telegram_id, m.display_name, m.status, m.removed_at_utc
+                   FROM members m JOIN membership_periods mp ON mp.member_id=m.id
+                   GROUP BY m.id HAVING COUNT(mp.id) > 1 ORDER BY m.id"""
+            )
+            members = list(await cursor.fetchall())
+            for member in members:
+                periods_cursor = await conn.execute(
+                    """SELECT * FROM membership_periods WHERE member_id=?
+                       ORDER BY starts_at_utc, id""",
+                    (int(member["id"]),),
+                )
+                periods = list(await periods_cursor.fetchall())
+                keeper = periods[0]
+                earliest_start = str(keeper["starts_at_utc"])
+                final_end = None
+                if member["status"] == "removed":
+                    closed_ends = [str(row["ends_at_utc"]) for row in periods if row["ends_at_utc"]]
+                    final_end = (
+                        str(member["removed_at_utc"])
+                        if member["removed_at_utc"]
+                        else max(closed_ends, default=earliest_start)
+                    )
+                await conn.execute(
+                    "DELETE FROM membership_periods WHERE member_id=? AND id<>?",
+                    (int(member["id"]), int(keeper["id"])),
+                )
+                await conn.execute(
+                    """UPDATE membership_periods SET starts_at_utc=?, ends_at_utc=?
+                       WHERE id=?""",
+                    (earliest_start, final_end, int(keeper["id"])),
+                )
+                await conn.execute(
+                    "UPDATE members SET added_at_utc=? WHERE id=?",
+                    (earliest_start, int(member["id"])),
+                )
+            if members:
+                await self._audit_tx(
+                    conn,
+                    actor_id,
+                    "membership_history.repair",
+                    "membership_periods",
+                    "all",
+                    None,
+                    {"members_repaired": len(members)},
+                )
+        return members
+
     async def add_admin(
         self,
         actor_id: int,
@@ -1334,6 +1427,13 @@ class BusinessService:
             raise BusinessError("freeze start must be before or equal to end")
         now = to_utc_iso(utc_now())
         async with self.db.transaction() as conn:
+            member = await (
+                await conn.execute(
+                    "SELECT 1 FROM members WHERE id=? AND status='active'", (member_id,)
+                )
+            ).fetchone()
+            if not member:
+                raise BusinessError("active member required")
             cursor = await conn.execute(
                 """INSERT INTO freeze_periods
                    (member_id, starts_on, ends_on, created_at_utc, created_by_telegram_id)

@@ -823,5 +823,92 @@ DEFAULT_TEMPLATES.update(
         "label.fine.paid": DefaultTemplate("labels", "✅ مدفوعة"),
         "label.fine.waived": DefaultTemplate("labels", "🟡 معفاة"),
         "label.fine.unpaid": DefaultTemplate("labels", "🔴 مفتوحة"),
+        "admin.success": DefaultTemplate(
+            "admin",
+            "✅ تم تنفيذ الإجراء بنجاح.\n\n🛠️ الإجراء: {action}\n📌 التفاصيل: {details}",
+            ("action", "details"),
+        ),
+        "admin.attendance.draft_saved": DefaultTemplate(
+            "admin", "✅ {member_name}: {attendance_status}",
+            ("member_name", "attendance_status"),
+        ),
+        "label.draft.present": DefaultTemplate("labels", "✅ حاضر"),
+        "label.draft.absent": DefaultTemplate("labels", "❌ غائب"),
+        "label.draft.late_unreported_arrived": DefaultTemplate(
+            "labels", "🕐 وصل بعد المهلة"
+        ),
+        "admin.action.unfreeze": DefaultTemplate("admin", "▶️ فك التجميد مبكراً"),
+        "admin.action.emergency_decision": DefaultTemplate("admin", "🚨 قرار طلب الطارئ"),
+        "admin.action.withdrawal_decision": DefaultTemplate("admin", "↩️ قرار سحب الاعتذار"),
+        "admin.action.meeting_field": DefaultTemplate(
+            "admin", "✏️ تعديل {field_name}", ("field_name",)
+        ),
+        "admin.button.rename_member": DefaultTemplate("buttons", "✏️ تعديل الاسم"),
+        "admin.prompt.rename_member": DefaultTemplate(
+            "admin", "✏️ تعديل اسم العضو\n\nالاسم الحالي: {old_name}\nأرسل الاسم الجديد.",
+            ("old_name",),
+        ),
+        "member.name_changed": DefaultTemplate(
+            "notifications",
+            "✏️ تم تعديل اسمك في البوت بواسطة الإدارة.\nالاسم السابق: {old_name}\nالاسم الجديد: {new_name}",
+            ("old_name", "new_name"),
+        ),
+        "member.removed_notice": DefaultTemplate(
+            "notifications", "🚪 تم إيقاف عضويتك في المجلس بواسطة الإدارة."
+        ),
+        "admin.freeze.member_picker": DefaultTemplate(
+            "admin", "⏸️ اختر العضو الذي تريد تجميد عضويته:"
+        ),
+        "member.freeze_started": DefaultTemplate(
+            "notifications",
+            "⏸️ تم تجميد عضويتك بواسطة الإدارة.\nمن: {start_date}\nحتى نهاية: {end_date}\nلن تُطالب بحضور المجالس الواقعة ضمن هذه المدة، ولا تحتاج لتقديم اعتذار عنها.",
+            ("start_date", "end_date"),
+        ),
+        "member.freeze_ended_by_admin": DefaultTemplate(
+            "notifications", "▶️ تم إنهاء تجميد عضويتك مبكراً بواسطة الإدارة، وأصبحت عضويتك نشطة من جديد."
+        ),
+        "member.online_exemption_changed": DefaultTemplate(
+            "notifications", "🌐 تم تعديل صلاحية رابط الحضور أونلاين الخاصة بك.\nالحالة الجديدة: {state}",
+            ("state",),
+        ),
+        "label.notification.member_updated": DefaultTemplate("labels", "تحديث بيانات العضو"),
+        "label.notification.attendance_finalized": DefaultTemplate(
+            "labels", "تثبيت الحضور"
+        ),
+        "label.notification.attendance_updated": DefaultTemplate(
+            "labels", "تصحيح الحضور"
+        ),
+        "attendance.finalized_notice": DefaultTemplate(
+            "notifications",
+            "🧾 تم إنهاء المجلس وتثبيت الحضور.\n📅 المجلس: {meeting_title}\n📌 حالتك المسجلة: {attendance_status}",
+            ("meeting_title", "attendance_status"),
+        ),
+        "meeting.finalized_summary": DefaultTemplate(
+            "admin",
+            "✅ تم إنهاء المجلس وتثبيت الحضور بنجاح.\n\nالحاضرون: {present_count}\nالغائبون: {absent_count}\nالمعتذرون: {excused_count}\nالغرامات الجديدة: {fine_count}",
+            ("present_count", "absent_count", "excused_count", "fine_count"),
+        ),
+        "attendance.corrected_notice": DefaultTemplate(
+            "notifications",
+            "🔄 تم تصحيح حالة حضورك بواسطة الإدارة.\n📅 المجلس: {meeting_title}\nالحالة السابقة: {old_status}\nالحالة الجديدة: {new_status}",
+            ("meeting_title", "old_status", "new_status"),
+        ),
+        "membership_repair.preview": DefaultTemplate(
+            "admin",
+            "🛠️ تصحيح تاريخ العضوية\n\nالأعضاء الذين سيُصحح سجلهم: {member_count}\nفترات العضوية الزائدة التي ستُدمج: {extra_periods}\n\nسيتم إنشاء نسخة احتياطية تلقائياً قبل التنفيذ. هل تريد المتابعة؟",
+            ("member_count", "extra_periods"),
+        ),
+        "membership_repair.none": DefaultTemplate(
+            "admin", "✅ لا توجد فترات عضوية مكررة تحتاج إلى تصحيح."
+        ),
+        "membership_repair.done": DefaultTemplate(
+            "admin",
+            "✅ تم تصحيح تاريخ العضوية بنجاح.\nالأعضاء المصححون: {member_count}\nالنسخة الاحتياطية: {backup_name}",
+            ("member_count", "backup_name"),
+        ),
+        "membership_repair.member_notice": DefaultTemplate(
+            "notifications",
+            "🛠️ تم تصحيح تاريخ عضويتك الإداري ليبدأ من تاريخ انضمامك الأول. لا يلزمك اتخاذ أي إجراء.",
+        ),
     }
 )

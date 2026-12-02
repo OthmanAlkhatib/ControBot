@@ -335,6 +335,71 @@ async def test_member_can_submit_again_after_withdrawing_excuse(service, db):
 
 
 @pytest.mark.asyncio
+async def test_membership_history_repair_merges_only_duplicate_periods(service, db):
+    first_id = await service.add_member(SUPER_ADMIN_ID, 710, "عضو متعدد")
+    first_start = to_utc_iso(utc_now() - timedelta(days=90))
+    await db.execute("UPDATE members SET added_at_utc=? WHERE id=?", (first_start, first_id))
+    await db.execute(
+        "UPDATE membership_periods SET starts_at_utc=? WHERE member_id=?",
+        (first_start, first_id),
+    )
+    await service.remove_member(SUPER_ADMIN_ID, first_id)
+    await service.add_member(SUPER_ADMIN_ID, 710, "عضو متعدد")
+    await service.remove_member(SUPER_ADMIN_ID, first_id)
+    await service.add_member(SUPER_ADMIN_ID, 710, "عضو متعدد")
+
+    single_id = await service.add_member(SUPER_ADMIN_ID, 711, "عضو ثابت")
+    single_before = await db.fetchone(
+        "SELECT * FROM membership_periods WHERE member_id=?", (single_id,)
+    )
+
+    member_count, extra_periods = await service.membership_history_repair_preview(SUPER_ADMIN_ID)
+    assert (member_count, extra_periods) == (1, 2)
+    repaired = await service.repair_membership_history(SUPER_ADMIN_ID)
+    assert [int(row["id"]) for row in repaired] == [first_id]
+
+    periods = await db.fetchall(
+        "SELECT * FROM membership_periods WHERE member_id=?", (first_id,)
+    )
+    assert len(periods) == 1
+    assert periods[0]["starts_at_utc"] == first_start
+    assert periods[0]["ends_at_utc"] is None
+    single_after = await db.fetchone(
+        "SELECT * FROM membership_periods WHERE member_id=?", (single_id,)
+    )
+    assert dict(single_after) == dict(single_before)
+
+    removed_id = await service.add_member(SUPER_ADMIN_ID, 713, "عضو مزال")
+    await service.remove_member(SUPER_ADMIN_ID, removed_id)
+    await service.add_member(SUPER_ADMIN_ID, 713, "عضو مزال")
+    await service.remove_member(SUPER_ADMIN_ID, removed_id)
+    removed = await db.fetchone(
+        "SELECT removed_at_utc FROM members WHERE id=?", (removed_id,)
+    )
+    repaired = await service.repair_membership_history(SUPER_ADMIN_ID)
+    assert [int(row["id"]) for row in repaired] == [removed_id]
+    removed_periods = await db.fetchall(
+        "SELECT ends_at_utc FROM membership_periods WHERE member_id=?", (removed_id,)
+    )
+    assert len(removed_periods) == 1
+    assert removed_periods[0]["ends_at_utc"] == removed["removed_at_utc"]
+
+
+@pytest.mark.asyncio
+async def test_rename_member_keeps_supervisor_name_in_sync(service, db):
+    member_id = await service.add_member(SUPER_ADMIN_ID, 712, "الاسم القديم")
+    await service.add_admin(SUPER_ADMIN_ID, member_id, can_attendance=True)
+    old_name, new_name = await service.rename_member(
+        SUPER_ADMIN_ID, member_id, "الاسم الصحيح"
+    )
+    assert (old_name, new_name) == ("الاسم القديم", "الاسم الصحيح")
+    member = await db.fetchone("SELECT display_name FROM members WHERE id=?", (member_id,))
+    admin = await db.fetchone("SELECT display_name FROM admins WHERE telegram_id=712")
+    assert member["display_name"] == "الاسم الصحيح"
+    assert admin["display_name"] == "الاسم الصحيح"
+
+
+@pytest.mark.asyncio
 async def test_financial_change_queues_emoji_notification_for_target_member(service, db):
     member_id = await established_member(service)
     meeting_id = await insert_meeting(db, title="مجلس مالي", start=utc_now() - timedelta(hours=1))

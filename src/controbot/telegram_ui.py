@@ -61,6 +61,9 @@ class TelegramUI:
         application.add_handler(CommandHandler("help", self.help))
         application.add_handler(CommandHandler("cancel", self.cancel))
         application.add_handler(CommandHandler("admin", self.show_admin_menu))
+        application.add_handler(
+            CommandHandler("repair_membership_history", self.repair_membership_history_command)
+        )
         application.add_handler(CallbackQueryHandler(self.callback_router))
         application.add_handler(MessageHandler(filters.Document.ALL, self.document_router))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.text_router))
@@ -74,6 +77,11 @@ class TelegramUI:
 
     async def attendance_label(self, status: str) -> str:
         return await self.t(f"label.attendance.{status}")
+
+    async def _recorded_attendance_label(self, status: str, attendance_mode: str | None) -> str:
+        if status == "present" and attendance_mode == "online":
+            return await self.t("label.attendance.online")
+        return await self.attendance_label(status)
 
     async def fine_reason_label(self, reason: str) -> str:
         return await self.t(f"label.fine.{reason}")
@@ -173,6 +181,42 @@ class TelegramUI:
             await self.clear_state(update.effective_user.id)
         if update.effective_message:
             await update.effective_message.reply_text(await self.t("cancelled"))
+
+    async def repair_membership_history_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        user, message = update.effective_user, update.effective_message
+        if not user or not message:
+            return
+        try:
+            await self.business.require_role(user.id, Role.SUPER_ADMIN)
+        except PermissionDenied:
+            await message.reply_text(await self.t("unauthorized"))
+            return
+        member_count, extra_periods = await self.business.membership_history_repair_preview(user.id)
+        if not member_count:
+            await message.reply_text(await self.t("membership_repair.none"))
+            return
+        await message.reply_text(
+            await self.t(
+                "membership_repair.preview",
+                member_count=member_count,
+                extra_periods=extra_periods,
+            ),
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            await self.t("label.confirm"),
+                            callback_data="repairmemberships:confirm",
+                        ),
+                        InlineKeyboardButton(
+                            await self.t("label.cancel"), callback_data="adminhome:1"
+                        ),
+                    ]
+                ]
+            ),
+        )
 
     async def text_router(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
@@ -276,7 +320,6 @@ class TelegramUI:
             ),
             "member_name": ("member_id", "admin.prompt.member_id", {}),
             "admin_name": ("admin_id", "admin.prompt.admin_id", {}),
-            "freeze_start": ("freeze_member_id", "admin.prompt.freeze_member_id", {}),
             "freeze_end": (
                 "freeze_start",
                 "admin.prompt.freeze_start",
@@ -296,6 +339,10 @@ class TelegramUI:
         }:
             await self.clear_state(user_id)
             await self._show_meeting_edit_fields(responder, int(data["meeting_id"]))
+            return
+        if state == "freeze_start":
+            await self.clear_state(user_id)
+            await self._show_freeze_member_picker(responder)
             return
         if state == "correction_reason":
             await self.clear_state(user_id)
@@ -330,7 +377,6 @@ class TelegramUI:
             "grace_minutes": "settings",
             "edit_text": "texts",
             "text_search": "texts",
-            "freeze_member_id": "freezes",
             "waive_reason": "fines",
             "adjust_fine_amount": "fines",
             "settlement_reason": "fines",
@@ -342,6 +388,7 @@ class TelegramUI:
             "join_uses": "members",
             "online_link": "meetings",
             "setting_integer": "settings",
+            "rename_member": "members",
             "excuse_reason": None,
         }
         await self.clear_state(user_id)
@@ -567,7 +614,28 @@ class TelegramUI:
         assert query and user
         parts = data.split(":")
         action = parts[0]
-        if action == "excuse":
+        if action == "repairmemberships":
+            await self.business.require_role(user.id, Role.SUPER_ADMIN)
+            backup_name = f"membership-history-before-{utc_now().strftime('%Y%m%d-%H%M%S')}.db"
+            backup_path = self.db.path.parent / "backups" / backup_name
+            await self.backup.export(backup_path)
+            repaired_members = await self.business.repair_membership_history(user.id)
+            for member in repaired_members:
+                await self.notifications.enqueue(
+                    f"membership-history-repaired:{member['id']}",
+                    int(member["telegram_id"]),
+                    "member_updated",
+                    await self.t("membership_repair.member_notice"),
+                )
+            await query.edit_message_text(
+                await self.t(
+                    "membership_repair.done",
+                    member_count=len(repaired_members),
+                    backup_name=backup_name,
+                ),
+                reply_markup=await self.back_markup("admin:members"),
+            )
+        elif action == "excuse":
             meeting_id = int(parts[1])
             keyboard = [
                 [
@@ -788,7 +856,17 @@ class TelegramUI:
             await self.business.set_attendance_draft(
                 user.id, int(parts[1]), int(parts[2]), parts[3]
             )
-            await query.answer(await self.t("admin.saved"), show_alert=False)
+            member = await self.db.fetchone(
+                "SELECT display_name FROM members WHERE id=?", (int(parts[2]),)
+            )
+            await query.answer(
+                await self.t(
+                    "admin.attendance.draft_saved",
+                    member_name=member["display_name"],
+                    attendance_status=await self.t(f"label.draft.{parts[3]}"),
+                ),
+                show_alert=False,
+            )
             await self._show_attendance_members(query, int(parts[1]))
         elif action == "preview":
             summary = await self.business.preview_finalize(user.id, int(parts[1]))
@@ -826,7 +904,15 @@ class TelegramUI:
         elif action == "finalize":
             summary = await self.business.finalize_meeting(user.id, int(parts[1]))
             await self._post_finalize_notifications(int(parts[1]))
-            await query.edit_message_text(await self.t("meeting.finalized"))
+            await query.edit_message_text(
+                await self.t(
+                    "meeting.finalized_summary",
+                    present_count=summary.present,
+                    absent_count=summary.absent,
+                    excused_count=summary.excused,
+                    fine_count=summary.fines,
+                )
+            )
             if await self.business.role_for(user.id) == Role.ADMIN:
                 await self._notify_admin_action(
                     user.id, "meeting.finalize", await self._attendance_report_text(int(parts[1]))
@@ -851,7 +937,9 @@ class TelegramUI:
             )
         elif action == "emdec":
             target = await self.db.fetchone(
-                """SELECT m.telegram_id FROM excuses e JOIN members m ON m.id=e.member_id WHERE e.id=?""",
+                """SELECT m.telegram_id, m.display_name, mt.title AS meeting_title
+                   FROM excuses e JOIN members m ON m.id=e.member_id
+                   JOIN meetings mt ON mt.id=e.meeting_id WHERE e.id=?""",
                 (int(parts[1]),),
             )
             await self.business.decide_emergency(user.id, int(parts[1]), parts[2] == "1")
@@ -864,13 +952,19 @@ class TelegramUI:
                     await self.t(key),
                 )
             await query.edit_message_text(
-                await self.t("admin.saved"),
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.action.emergency_decision"),
+                    details=f"{target['display_name']} — {target['meeting_title']} — {await self.t(key)}",
+                ),
                 reply_markup=await self.back_markup("admin:approvals"),
             )
         elif action == "wddec":
             target = await self.db.fetchone(
-                """SELECT m.telegram_id FROM withdrawal_requests wr JOIN excuses e ON e.id=wr.excuse_id
-                   JOIN members m ON m.id=e.member_id WHERE wr.id=?""",
+                """SELECT m.telegram_id, m.display_name, mt.title AS meeting_title
+                   FROM withdrawal_requests wr JOIN excuses e ON e.id=wr.excuse_id
+                   JOIN members m ON m.id=e.member_id JOIN meetings mt ON mt.id=e.meeting_id
+                   WHERE wr.id=?""",
                 (int(parts[1]),),
             )
             financial_conflict = await self.business.decide_withdrawal(
@@ -886,7 +980,14 @@ class TelegramUI:
                 )
             suffix = await self.t("admin.correction.payment_conflict") if financial_conflict else ""
             await query.edit_message_text(
-                (await self.t("admin.saved")) + suffix,
+                (
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.action.withdrawal_decision"),
+                        details=f"{target['display_name']} — {target['meeting_title']} — {await self.t(key)}",
+                    )
+                )
+                + suffix,
                 reply_markup=await self.back_markup("admin:approvals"),
             )
         elif action == "payfine":
@@ -896,7 +997,12 @@ class TelegramUI:
                 user.id, int(parts[1]), await self.t("admin.button.pay"), before
             )
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:fines")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.pay"),
+                    details=f"#{parts[1]}",
+                ),
+                reply_markup=await self.back_markup("admin:fines"),
             )
         elif action == "reopenfine":
             before = await self.db.fetchone("SELECT * FROM fines WHERE id=?", (int(parts[1]),))
@@ -905,7 +1011,12 @@ class TelegramUI:
                 user.id, int(parts[1]), await self.t("admin.button.reopen"), before
             )
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:fines")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.reopen"),
+                    details=f"#{parts[1]}",
+                ),
+                reply_markup=await self.back_markup("admin:fines"),
             )
         elif action == "fineview":
             await self._show_fine_groups(query, parts[1])
@@ -957,6 +1068,23 @@ class TelegramUI:
                     ]
                 ),
             )
+        elif action == "renamemember":
+            await self.business.require_role(user.id, Role.SUPER_ADMIN)
+            member = await self.db.fetchone(
+                "SELECT id, display_name FROM members WHERE id=? AND status='active'",
+                (int(parts[1]),),
+            )
+            if not member:
+                raise BusinessError("active member not found")
+            await self.set_state(
+                user.id,
+                "rename_member",
+                {"member_id": int(member["id"]), "old_name": member["display_name"]},
+            )
+            await query.edit_message_text(
+                await self.t("admin.prompt.rename_member", old_name=member["display_name"]),
+                reply_markup=await self.back_markup(f"memberprofile:{member['id']}"),
+            )
         elif action == "memberprofile":
             await self._show_member_profile(query, int(parts[1]))
         elif action == "removedmemberprofile":
@@ -964,9 +1092,22 @@ class TelegramUI:
                 query, int(parts[1]), back_callback="admin:removedmembers"
             )
         elif action == "remmember":
+            member = await self.db.fetchone(
+                "SELECT telegram_id, display_name FROM members WHERE id=?", (int(parts[1]),)
+            )
             await self.business.remove_member(user.id, int(parts[1]), "telegram_confirmed_removal")
+            await self.notifications.enqueue(
+                f"member-removed:{parts[1]}:{to_utc_iso(utc_now())}",
+                int(member["telegram_id"]),
+                "member_updated",
+                await self.t("member.removed_notice"),
+            )
             await query.edit_message_text(
-                await self.t("admin.saved"),
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.remove_member"),
+                    details=member["display_name"],
+                ),
                 reply_markup=await self.back_markup("admin:listmembers"),
             )
         elif action == "remadminask":
@@ -1074,6 +1215,10 @@ class TelegramUI:
                 parts[3] == "1",
             )
         elif action in {"permsave", "permset"}:
+            admin = await self.db.fetchone(
+                "SELECT display_name FROM admins WHERE telegram_id=? AND active=1",
+                (int(parts[1]),),
+            )
             await self.business.update_admin_permissions(
                 user.id, int(parts[1]), can_attendance=parts[2] == "1", can_finance=parts[3] == "1"
             )
@@ -1085,7 +1230,11 @@ class TelegramUI:
                 await self.t("admin.permissions_changed_notice", permissions=permissions),
             )
             await query.edit_message_text(
-                await self.t("admin.permission.saved"),
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.admin_permissions"),
+                    details=f"{admin['display_name']} — {permissions}",
+                ),
                 reply_markup=await self.back_markup(f"adminprofile:{parts[1]}"),
             )
         elif action == "addpermchoose":
@@ -1123,10 +1272,18 @@ class TelegramUI:
             )
             await self.clear_state(user.id)
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:admins")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.add_admin"),
+                    details=f"{form['display_name']} — {permissions}",
+                ),
+                reply_markup=await self.back_markup("admin:admins"),
             )
         elif action == "remadmin":
             telegram_id = int(parts[1])
+            admin = await self.db.fetchone(
+                "SELECT display_name FROM admins WHERE telegram_id=?", (telegram_id,)
+            )
             await self.business.remove_admin(user.id, telegram_id)
             await self.notifications.enqueue(
                 f"supervisor-removed:{telegram_id}:{to_utc_iso(utc_now())}",
@@ -1135,7 +1292,12 @@ class TelegramUI:
                 await self.t("admin.supervision_removed_notice"),
             )
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:admins")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.remove_admin_named", admin_name=admin["display_name"]),
+                    details=admin["display_name"],
+                ),
+                reply_markup=await self.back_markup("admin:admins"),
             )
         elif action == "unfreezeask":
             await self.business.require_role(user.id, Role.SUPER_ADMIN)
@@ -1155,9 +1317,25 @@ class TelegramUI:
                 ),
             )
         elif action == "unfreeze":
+            freeze = await self.db.fetchone(
+                """SELECT f.id, m.telegram_id, m.display_name FROM freeze_periods f
+                   JOIN members m ON m.id=f.member_id WHERE f.id=?""",
+                (int(parts[1]),),
+            )
             await self.business.end_freeze_early(user.id, int(parts[1]))
+            await self.notifications.enqueue(
+                f"freeze-ended:{parts[1]}:{to_utc_iso(utc_now())}",
+                int(freeze["telegram_id"]),
+                "member_updated",
+                await self.t("member.freeze_ended_by_admin"),
+            )
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:freezes")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.action.unfreeze"),
+                    details=freeze["display_name"],
+                ),
+                reply_markup=await self.back_markup("admin:freezes"),
             )
         elif action == "editmeet":
             await self.business.require_role(user.id, Role.SUPER_ADMIN)
@@ -1316,11 +1494,48 @@ class TelegramUI:
         elif action == "joinstop":
             await self.business.disable_join_link(user.id, int(parts[1]))
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:joinstop")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.disable_link"),
+                    details=f"#{parts[1]}",
+                ),
+                reply_markup=await self.back_markup("admin:joinstop"),
             )
         elif action == "onlineexempt":
-            await self.business.set_online_exemption(user.id, int(parts[1]), parts[2] == "1")
-            await self._show_online_access(query)
+            active = parts[2] == "1"
+            member = await self.db.fetchone(
+                "SELECT telegram_id, display_name FROM members WHERE id=?", (int(parts[1]),)
+            )
+            await self.business.set_online_exemption(user.id, int(parts[1]), active)
+            state_label = await self.t("label.enabled" if active else "label.disabled")
+            await self.notifications.enqueue(
+                f"online-exemption:{parts[1]}:{to_utc_iso(utc_now())}",
+                int(member["telegram_id"]),
+                "member_updated",
+                await self.t("member.online_exemption_changed", state=state_label),
+            )
+            await self._show_online_access(
+                query,
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.online_access"),
+                    details=f"{member['display_name']} — {state_label}",
+                ),
+            )
+        elif action == "freezepage":
+            await self._show_freeze_member_picker(query, int(parts[1]))
+        elif action == "freezemember":
+            await self.business.require_role(user.id, Role.SUPER_ADMIN)
+            member = await self.db.fetchone(
+                "SELECT id FROM members WHERE id=? AND status='active'", (int(parts[1]),)
+            )
+            if not member:
+                raise BusinessError("active member not found")
+            await self.set_state(user.id, "freeze_start", {"member_id": int(parts[1])})
+            await query.edit_message_text(
+                await self.t("admin.prompt.freeze_start"),
+                reply_markup=await self.back_markup("admin:newfreeze"),
+            )
         elif action == "reportdetail":
             await self.business.require_admin_permission(user.id, "finance")
             await self._show_detailed_report(query)
@@ -1337,7 +1552,12 @@ class TelegramUI:
         elif action == "textr":
             await self.business.restore_text(user.id, parts[1])
             await query.edit_message_text(
-                await self.t("admin.saved"), reply_markup=await self.back_markup("admin:texts")
+                await self.t(
+                    "admin.success",
+                    action=await self.t("admin.button.restore_default"),
+                    details=parts[1],
+                ),
+                reply_markup=await self.back_markup("admin:texts"),
             )
         elif action == "textedit":
             key = parts[1]
@@ -1728,13 +1948,55 @@ class TelegramUI:
                 await self.t("admin.freezes.title"), reply_markup=InlineKeyboardMarkup(buttons)
             )
         elif section == "newfreeze":
-            await self.set_state(user.id, "freeze_member_id", {})
-            await query.edit_message_text(
-                await self.t("admin.prompt.freeze_member_id"),
-                reply_markup=await self.back_markup("flowcancel:freezes"),
-            )
+            await self.clear_state(user.id)
+            await self._show_freeze_member_picker(query)
         elif section == "reports":
             await self._show_reports(query)
+
+    async def _show_freeze_member_picker(self, query, page: int = 0) -> None:
+        page_size = 8
+        count_row = await self.db.fetchone(
+            "SELECT COUNT(*) AS count FROM members WHERE status='active'"
+        )
+        total = int(count_row["count"])
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(max(0, page), pages - 1)
+        members = await self.db.fetchall(
+            """SELECT id, display_name FROM members WHERE status='active'
+               ORDER BY display_name COLLATE NOCASE LIMIT ? OFFSET ?""",
+            (page_size, page * page_size),
+        )
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    f"👤 {member['display_name']}",
+                    callback_data=f"freezemember:{member['id']}",
+                )
+            ]
+            for member in members
+        ]
+        navigation = []
+        if page > 0:
+            navigation.append(
+                InlineKeyboardButton(
+                    await self.t("label.previous"), callback_data=f"freezepage:{page - 1}"
+                )
+            )
+        if page < pages - 1:
+            navigation.append(
+                InlineKeyboardButton(
+                    await self.t("label.next"), callback_data=f"freezepage:{page + 1}"
+                )
+            )
+        if navigation:
+            buttons.append(navigation)
+        buttons.append([await self.back_button("admin:freezes")])
+        await query.edit_message_text(
+            await self.t("admin.freeze.member_picker")
+            if members
+            else await self.t("admin.no_items"),
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
 
     async def _show_attendance_members(self, query, meeting_id: int, page: int = 0) -> None:
         members = await self.business.meeting_roster(meeting_id)
@@ -1887,7 +2149,7 @@ class TelegramUI:
             reply_markup=InlineKeyboardMarkup(rows),
         )
 
-    async def _show_settings(self, query) -> None:
+    async def _show_settings(self, query, notice: str | None = None) -> None:
         emergency = await self.business.get_bool_setting("emergency_approval_required")
         lateness = await self.business.get_bool_setting("lateness_enabled")
         grace = await self.business.get_setting("lateness_grace_minutes")
@@ -1895,17 +2157,18 @@ class TelegramUI:
         absence_fine = int(await self.business.get_setting("unexcused_absence_fine_cents")) / 100
         threshold = await self.business.get_setting("excuse_late_threshold_hours")
         online_limit = await self.business.get_setting("online_monthly_limit")
+        summary = await self.t(
+            "admin.settings.summary",
+            emergency_state=await self.t("label.enabled" if emergency else "label.disabled"),
+            lateness_state=await self.t("label.enabled" if lateness else "label.disabled"),
+            grace=grace,
+            late_fine=f"{late_fine:.2f}",
+            absence_fine=f"{absence_fine:.2f}",
+            threshold=threshold,
+            online_limit=online_limit,
+        )
         await query.edit_message_text(
-            await self.t(
-                "admin.settings.summary",
-                emergency_state=await self.t("label.enabled" if emergency else "label.disabled"),
-                lateness_state=await self.t("label.enabled" if lateness else "label.disabled"),
-                grace=grace,
-                late_fine=f"{late_fine:.2f}",
-                absence_fine=f"{absence_fine:.2f}",
-                threshold=threshold,
-                online_limit=online_limit,
-            ),
+            f"{notice}\n\n{summary}" if notice else summary,
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
@@ -1964,7 +2227,18 @@ class TelegramUI:
             )
             return
         await self.business.set_setting(user_id, parts[0], parts[1])
-        await self._show_settings(query)
+        action_key = {
+            "emergency_approval_required": "admin.button.toggle_emergency",
+            "lateness_enabled": "admin.button.toggle_lateness",
+        }[parts[0]]
+        await self._show_settings(
+            query,
+            await self.t(
+                "admin.success",
+                action=await self.t(action_key),
+                details=await self.t("label.enabled" if parts[1] == "true" else "label.disabled"),
+            ),
+        )
 
     async def _show_texts(self, query, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
         search = str(context.user_data.get("text_search", "")).strip()
@@ -2331,8 +2605,41 @@ class TelegramUI:
                 if member:
                     await self._enqueue_member_added(member)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.add_member"),
+                        details=f"{member['display_name']} — {member['telegram_id']}",
+                    ),
                     reply_markup=await self.back_markup("admin:members"),
+                )
+            elif state == "rename_member":
+                member = await self.db.fetchone(
+                    "SELECT telegram_id FROM members WHERE id=? AND status='active'",
+                    (int(data["member_id"]),),
+                )
+                if not member:
+                    raise BusinessError("active member not found")
+                old_name, new_name = await self.business.rename_member(
+                    user.id, int(data["member_id"]), text
+                )
+                await self.clear_state(user.id)
+                await self.notifications.enqueue(
+                    f"member-renamed:{data['member_id']}:{to_utc_iso(utc_now())}",
+                    int(member["telegram_id"]),
+                    "member_updated",
+                    await self.t(
+                        "member.name_changed", old_name=old_name, new_name=new_name
+                    ),
+                )
+                await message.reply_text(
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.rename_member"),
+                        details=f"{old_name} → {new_name}",
+                    ),
+                    reply_markup=await self.back_markup(
+                        f"memberprofile:{int(data['member_id'])}"
+                    ),
                 )
             elif state == "join_uses":
                 uses = int(text)
@@ -2369,11 +2676,21 @@ class TelegramUI:
                         notice,
                     )
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.set_online_link"),
+                        details=f"{meeting['title']} — {online_url or await self.t('label.not_set')}",
+                    ),
                     reply_markup=await self.back_markup("admin:meetings"),
                 )
             elif state == "setting_integer":
                 key = data["key"]
+                setting_names = {
+                    "late_excuse_fine_cents": "admin.button.edit_late_fine",
+                    "unexcused_absence_fine_cents": "admin.button.edit_absence_fine",
+                    "excuse_late_threshold_hours": "admin.button.edit_threshold",
+                    "online_monthly_limit": "admin.button.edit_online_limit",
+                }
                 if key in {"late_excuse_fine_cents", "unexcused_absence_fine_cents"}:
                     value = str(int(round(float(text.replace(",", ".")) * 100)))
                 else:
@@ -2381,21 +2698,31 @@ class TelegramUI:
                 await self.business.set_setting(user.id, key, value)
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success", action=await self.t(setting_names[key]), details=text
+                    ),
                     reply_markup=await self.back_markup("admin:settings"),
                 )
             elif state == "grace_minutes":
                 await self.business.set_setting(user.id, "lateness_grace_minutes", text)
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.edit_grace"),
+                        details=text,
+                    ),
                     reply_markup=await self.back_markup("admin:settings"),
                 )
             elif state == "edit_text":
                 await self.business.update_text(user.id, data["key"], text)
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.texts"),
+                        details=data["key"],
+                    ),
                     reply_markup=InlineKeyboardMarkup(
                         [
                             [
@@ -2451,15 +2778,6 @@ class TelegramUI:
                     await self.t("admin.texts.choose") if rows else await self.t("admin.no_items"),
                     reply_markup=InlineKeyboardMarkup(keyboard),
                 )
-            elif state == "freeze_member_id":
-                member = await self.business.member_by_telegram_id(int(text))
-                if not member:
-                    raise BusinessError("member not found")
-                await self.set_state(user.id, "freeze_start", {"member_id": int(member["id"])})
-                await message.reply_text(
-                    await self.t("admin.prompt.freeze_start"),
-                    reply_markup=await self.back_markup("stateback:1"),
-                )
             elif state == "freeze_start":
                 parsed = datetime.strptime(text, "%d.%m.%Y").date()
                 data["starts_on"] = parsed.isoformat()
@@ -2471,10 +2789,30 @@ class TelegramUI:
             elif state == "freeze_end":
                 start = datetime.fromisoformat(data["starts_on"]).date()
                 end = datetime.strptime(text, "%d.%m.%Y").date()
-                await self.business.freeze_member(user.id, int(data["member_id"]), start, end)
+                member = await self.db.fetchone(
+                    "SELECT telegram_id, display_name FROM members WHERE id=? AND status='active'",
+                    (int(data["member_id"]),),
+                )
+                freeze_id = await self.business.freeze_member(
+                    user.id, int(data["member_id"]), start, end
+                )
                 await self.clear_state(user.id)
+                await self.notifications.enqueue(
+                    f"freeze-started:{freeze_id}",
+                    int(member["telegram_id"]),
+                    "member_updated",
+                    await self.t(
+                        "member.freeze_started",
+                        start_date=start.strftime("%d.%m.%Y"),
+                        end_date=end.strftime("%d.%m.%Y"),
+                    ),
+                )
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.new_freeze"),
+                        details=f"{member['display_name']} — {start.strftime('%d.%m.%Y')} → {end.strftime('%d.%m.%Y')}",
+                    ),
                     reply_markup=await self.back_markup("admin:freezes"),
                 )
             elif state == "waive_reason":
@@ -2487,7 +2825,11 @@ class TelegramUI:
                 )
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.waive"),
+                        details=f"#{data['fine_id']}",
+                    ),
                     reply_markup=await self.back_markup("admin:fines"),
                 )
             elif state == "adjust_fine_amount":
@@ -2513,7 +2855,11 @@ class TelegramUI:
                 )
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    await self.t("admin.saved"),
+                    await self.t(
+                        "admin.success",
+                        action=await self.t("admin.button.adjust"),
+                        details=f"#{data['fine_id']} — {int(data['amount_cents']) / 100:.2f} €",
+                    ),
                     reply_markup=await self.back_markup("admin:fines"),
                 )
             elif state == "settlement_reason":
@@ -2535,7 +2881,18 @@ class TelegramUI:
                 )
                 await self.clear_state(user.id)
                 await message.reply_text(
-                    (await self.t("admin.saved")) + await self.t("admin.settlement.recorded"),
+                    (
+                        await self.t(
+                            "admin.success",
+                            action=await self.t(
+                                "admin.button.refund"
+                                if data["settlement_type"] == "refund_recorded"
+                                else "admin.button.credit"
+                            ),
+                            details=f"#{data['fine_id']}",
+                        )
+                    )
+                    + await self.t("admin.settlement.recorded"),
                     reply_markup=await self.back_markup("admin:fines"),
                 )
             elif state == "edit_meeting_title":
@@ -2570,6 +2927,14 @@ class TelegramUI:
                     message, user.id, int(data["meeting_id"]), "content"
                 )
             elif state == "correction_reason":
+                before = await self.db.fetchone(
+                    """SELECT a.status, a.attendance_mode, m.telegram_id, m.display_name,
+                              mt.title AS meeting_title
+                       FROM attendance a JOIN members m ON m.id=a.member_id
+                       JOIN meetings mt ON mt.id=a.meeting_id
+                       WHERE a.meeting_id=? AND a.member_id=?""",
+                    (int(data["meeting_id"]), int(data["member_id"])),
+                )
                 conflict = await self.business.correct_attendance(
                     user.id,
                     int(data["meeting_id"]),
@@ -2579,6 +2944,27 @@ class TelegramUI:
                     physically_arrived=data["status"] in {"present", "late_unreported_arrived"},
                 )
                 await self.clear_state(user.id)
+                after = await self.db.fetchone(
+                    "SELECT status, attendance_mode FROM attendance WHERE meeting_id=? AND member_id=?",
+                    (int(data["meeting_id"]), int(data["member_id"])),
+                )
+                old_status = await self._recorded_attendance_label(
+                    before["status"], before["attendance_mode"]
+                )
+                new_status = await self._recorded_attendance_label(
+                    after["status"], after["attendance_mode"]
+                )
+                await self.notifications.enqueue(
+                    f"attendance-corrected:{data['meeting_id']}:{data['member_id']}:{to_utc_iso(utc_now())}",
+                    int(before["telegram_id"]),
+                    "attendance_updated",
+                    await self.t(
+                        "attendance.corrected_notice",
+                        meeting_title=before["meeting_title"],
+                        old_status=old_status,
+                        new_status=new_status,
+                    ),
+                )
                 if await self.business.role_for(user.id) == Role.ADMIN:
                     await self._notify_admin_action(
                         user.id,
@@ -2587,7 +2973,14 @@ class TelegramUI:
                     )
                 suffix = await self.t("admin.correction.payment_conflict") if conflict else ""
                 await message.reply_text(
-                    (await self.t("admin.saved")) + suffix,
+                    (
+                        await self.t(
+                            "admin.success",
+                            action=await self.t("admin.action.attendance_correct"),
+                            details=f"{before['display_name']} — {old_status} → {new_status}",
+                        )
+                    )
+                    + suffix,
                     reply_markup=await self.back_markup("admin:attendance"),
                 )
         except (ValueError, BusinessError):
@@ -2598,12 +2991,12 @@ class TelegramUI:
                 "meeting_content": "meetings",
                 "member_id": "members",
                 "member_name": "members",
+                "rename_member": "members",
                 "admin_id": "admins",
                 "admin_name": "admins",
                 "grace_minutes": "settings",
                 "edit_text": "texts",
                 "text_search": "texts",
-                "freeze_member_id": "freezes",
                 "freeze_start": "freezes",
                 "freeze_end": "freezes",
                 "waive_reason": "fines",
@@ -2749,6 +3142,25 @@ class TelegramUI:
 
     async def _post_finalize_notifications(self, meeting_id: int) -> None:
         meeting = await self.db.fetchone("SELECT title FROM meetings WHERE id=?", (meeting_id,))
+        attendance_rows = await self.db.fetchall(
+            """SELECT a.member_id, a.status, a.attendance_mode, m.telegram_id
+               FROM attendance a JOIN members m ON m.id=a.member_id
+               WHERE a.meeting_id=?""",
+            (meeting_id,),
+        )
+        for row in attendance_rows:
+            await self.notifications.enqueue(
+                f"attendance-finalized:{meeting_id}:{row['member_id']}",
+                int(row["telegram_id"]),
+                "attendance_finalized",
+                await self.t(
+                    "attendance.finalized_notice",
+                    meeting_title=meeting["title"],
+                    attendance_status=await self._recorded_attendance_label(
+                        row["status"], row["attendance_mode"]
+                    ),
+                ),
+            )
         fines = await self.db.fetchall(
             """SELECT f.id, f.amount_cents, f.reason, m.telegram_id FROM fines f
                JOIN members m ON m.id=f.member_id WHERE f.meeting_id=?""",
@@ -3136,7 +3548,7 @@ class TelegramUI:
             reply_markup=await self.back_markup("admin:members"),
         )
 
-    async def _show_online_access(self, query) -> None:
+    async def _show_online_access(self, query, notice: str | None = None) -> None:
         rows = await self.db.fetchall(
             """SELECT m.id, m.display_name,
                       CASE WHEN o.active=1 THEN 1 ELSE 0 END AS exempt
@@ -3153,8 +3565,10 @@ class TelegramUI:
             for row in rows
         ]
         buttons.append([await self.back_button("admin:members")])
+        title = await self.t("admin.online_access.title")
         await query.edit_message_text(
-            await self.t("admin.online_access.title"), reply_markup=InlineKeyboardMarkup(buttons)
+            f"{notice}\n\n{title}" if notice else title,
+            reply_markup=InlineKeyboardMarkup(buttons),
         )
 
     async def _show_meeting_edit_fields(self, query, meeting_id: int) -> None:
@@ -3209,8 +3623,21 @@ class TelegramUI:
     ) -> None:
         await self.clear_state(actor_id)
         await self._notify_meeting_changed(meeting_id, field)
+        meeting = await self.db.fetchone("SELECT * FROM meetings WHERE id=?", (meeting_id,))
+        local_start = from_utc_iso(meeting["starts_at_utc"]).astimezone(self.business.zone)
+        value = {
+            "title": meeting["title"],
+            "date": local_start.strftime("%d.%m.%Y"),
+            "time": local_start.strftime("%H:%M"),
+            "content": meeting["content"] or await self.t("label.not_set"),
+        }[field]
+        field_name = await self.t(f"label.meeting_field.{field}")
         await message.reply_text(
-            await self.t("admin.saved"),
+            await self.t(
+                "admin.success",
+                action=await self.t("admin.action.meeting_field", field_name=field_name),
+                details=f"{meeting['title']} — {value}",
+            ),
             reply_markup=await self.back_markup(f"editmeet:{meeting_id}"),
         )
 
@@ -3560,7 +3987,11 @@ class TelegramUI:
                     InlineKeyboardButton(
                         await self.t("admin.button.remove_member"),
                         callback_data=f"remmemberask:{member_id}",
-                    )
+                    ),
+                    InlineKeyboardButton(
+                        await self.t("admin.button.rename_member"),
+                        callback_data=f"renamemember:{member_id}",
+                    ),
                 ]
             )
         buttons.append([await self.back_button(back_callback)])
